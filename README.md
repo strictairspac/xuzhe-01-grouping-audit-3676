@@ -11,6 +11,45 @@
 3. 线路与分类核销
 4. 差异交付单
 
+## 分卷接收与自动核销（dossier）
+
+护箱清册与承运账单按卷分送、各自从第 1 卷编号、允许乱序到达。子系统位于
+`backend/src/dossier/`，状态写入独立 SQLite（路径由环境变量 `DOSSIER_DB_PATH`
+指定，默认 `/tmp/dossier_reconciliation.sqlite3`），与主 PostgreSQL 解耦。
+
+规则与对应实现：
+
+| 规则 | 落地方式 |
+|---|---|
+| 开批时两边各报应到卷数与记录总数 | `POST /api/dossier/batches`，申报存 `dossier_batches.declared` |
+| 缺卷、条数对不上、同边跨卷重号则整批不核销 | `domain.run_gate`，仅在两边卷数齐全时触发，失败置 `rejected` 且无差异单 |
+| 每卷收下即给回执 | 卷与回执在同一事务落库，回执含 `accepted/duplicate/rejected` 结局 |
+| 同卷重试不新增 | 规范化 SHA-256 内容哈希相同则回原回执，不写新行 |
+| 同边同卷号换内容拒收 | 哈希不同即拒收并留拒收回执，原卷内容不动；库内唯一索引兜底并发 |
+| 齐全且核对无误自动核销 | 末卷事务内重放 `finalize_if_ready`，全外连接勾稽 |
+| 中断恢复不重送、只出一份差异单 | 状态全部落库；`POST .../recover` 重放即可，报告以 `batch_id` 为主键 |
+| 差异单可回溯原卷 | 每条差异带两边来源卷号，报告附 `used_volumes`（卷号、回执、哈希、条数） |
+
+差异条目分四类：`matched`、`amount_mismatch`、`manifest_only`、`carrier_only`，
+金额为整数分，附净额差与分类计数。
+
+接口（沿用 viewer/operator/admin 鉴权，写操作需 operator 以上）：
+
+- `POST /api/dossier/batches` 开批
+- `POST /api/dossier/batches/{id}/volumes` 送卷（乱序、可重试）
+- `GET  /api/dossier/batches/{id}` 批次状态与拒收原因
+- `GET  /api/dossier/batches/{id}/receipts` 回执历史
+- `POST /api/dossier/batches/{id}/recover` 中断恢复
+- `GET  /api/dossier/batches/{id}/report` 唯一差异单
+
+无需数据库服务即可跑测试与演示：
+
+```bash
+cd backend
+python -m unittest discover -s tests -v
+python -m scripts.dossier_demo   # 含跨进程崩溃恢复与各类拒收场景
+```
+
 ## 核心机制
 
 PostgreSQL 用 GROUPING SETS 一次计算明细、线路、类别和全批金额，用 GROUPING 位掩码区分真实空类别与汇总层。Python 核对整数分差额、单边记录及待补类。
